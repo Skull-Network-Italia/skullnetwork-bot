@@ -101,3 +101,4 @@ function createLanguageModerator(config) {
 }
 
 module.exports = { createLanguageModerator, findViolation, normalize };
+module.exports = { createLanguageModerator, findViolation, normalize };

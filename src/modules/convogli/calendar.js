@@ -1,5 +1,4 @@
 const fs = require('fs');
-const { writeJsonAtomic } = require('../../utils/atomicWrite');
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 
 const EMBED_COLORS = {
@@ -10,7 +9,7 @@ const EMBED_COLORS = {
 function ensureConvogliStore(config) {
     const file = config.paths.convogliFile;
     if (!fs.existsSync(file)) {
-        writeJsonAtomic(file, { events: [], requests: [], meta: { inviteMessageId: '', calendarMessageIds: [] } });
+        fs.writeFileSync(file, JSON.stringify({ events: [], requests: [], meta: { inviteMessageId: '', calendarMessageId: '' } }, null, 2));
     }
 }
 
@@ -328,4 +327,8 @@ module.exports = {
     getMonthKey,
     // exported for testing
     buildCalendarEmbeds
+};
+    removeEventByTruckersmpId,
+    getWeekKey,
+    getMonthKey
 };

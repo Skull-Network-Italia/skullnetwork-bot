@@ -10,6 +10,7 @@ const {
     createApprovalButtons
 } = require('./modal');
 const { parseTruckersmpEvent, normalizeTruckersmpLink } = require('./parser');
+const { parseTruckersmpEvent } = require('./parser');
 const { validateConvoglio } = require('./validator');
 const { canModerateConvogli, approveRequest, rejectRequest } = require('./approval');
 
@@ -201,6 +202,7 @@ async function handleConvogliInteraction(interaction, client, config) {
                 await interaction.reply({ content: 'Link non valido. Usa un link evento tipo https://truckersmp.com/events/12345', flags: MessageFlags.Ephemeral });
                 return true;
             }
+            const link = interaction.fields.getTextInputValue('truckersmp_link').trim();
             const discordCode = sanitizeDiscordCode(interaction.fields.getTextInputValue('discord_code'));
             const vtcName = sanitizeVtcName(interaction.fields.getTextInputValue('vtc_name'));
             const ritrovoTime = sanitizeTime(interaction.fields.getTextInputValue('ritrovo_time'));
@@ -321,4 +323,5 @@ async function handleConvogliInteraction(interaction, client, config) {
 module.exports = {
     bootstrapConvogli,
     handleConvogliInteraction
+};
 };

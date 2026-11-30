@@ -1,13 +1,6 @@
 const { EmbedBuilder } = require('discord.js');
 const { loadConvogli, saveConvogli, refreshCalendarMessage } = require('./calendar');
 const { disableComponents } = require('./modal');
-const { buildInitialReminderFlags } = require('../../scheduler/reminders');
-
-async function notifyRequester(client, userId, content) {
-    if (!userId) return;
-    const user = await client.users.fetch(userId).catch(() => null);
-    if (user) await user.send(content).catch(() => null);
-}
 
 function canModerateConvogli(member, config) {
     if (!member) return false;

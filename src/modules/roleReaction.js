@@ -28,6 +28,25 @@ ${lines}
         .setColor(0x2F3136);
 }
 
+function buildRoleReactionEmbed() {
+    return new EmbedBuilder()
+        .setTitle('🎮 Seleziona i tuoi giochi e le tue community')
+        .setDescription(`
+Clicca per ricevere o rimuovere il ruolo:
+🚛 - ETS2 / ATS
+🚜 - FS22
+⚓ - World of Warships
+🚗 - Assetto Corsa
+✈️ - Microsoft Flight Simulator
+🎮 - Rainbow Six Siege
+🛠️ - Minecraft
+💀 - FiveM
+🇧🇬 - Bulgarian Community
+🇩🇪 - German Community
+        `)
+        .setColor(0x2F3136);
+}
+
 async function setupRoleReaction(client) {
     const channelId = config.roleReactionChannelId;
     const configuredRoles = Object.entries(config.roleByEmoji).filter(([, roleId]) => Boolean(roleId));
@@ -85,6 +104,11 @@ async function setupRoleReaction(client) {
         console.log('✅ Nuovo messaggio role reaction creato e salvato.');
     } else {
         await message.edit({ embeds: [buildRoleReactionEmbed(Object.keys(rolesMap))] });
+        message = await channel.send({ embeds: [buildRoleReactionEmbed()] });
+        fs.writeFileSync(config.paths.reactionMessageFile, JSON.stringify({ messageId: message.id }, null, 2));
+        console.log('✅ Nuovo messaggio role reaction creato e salvato.');
+    } else {
+        await message.edit({ embeds: [buildRoleReactionEmbed()] });
     }
 
     for (const emoji of Object.keys(rolesMap)) {
