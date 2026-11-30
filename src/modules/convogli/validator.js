@@ -13,6 +13,15 @@ function validateConvoglio({ store, parsedEvent, vtcName, isPartner }) {
         errors.push('Evento già presente: questo truckersmp_id è già salvato.');
     }
 
+    const alreadyPending = (store.requests || []).find(request => request.status === 'pending' && Number(request.event?.truckersmp_id) === Number(parsedEvent.truckersmp_id));
+    if (alreadyPending) {
+        errors.push('Esiste già una richiesta in attesa di approvazione per questo evento.');
+    }
+
+    if (!Number.isFinite(Number(parsedEvent.data_utc)) || Number(parsedEvent.data_utc) <= Date.now()) {
+        errors.push("L'evento è già iniziato o è nel passato.");
+    }
+
     if (!isValidTime(parsedEvent.ritrovo_time) || !isValidTime(parsedEvent.partenza_time)) {
         errors.push('Orari non validi: specifica ritrovo e partenza nel formato HH:mm.');
     }

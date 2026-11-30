@@ -1,6 +1,7 @@
 const axios = require('axios');
 const fs = require('fs');
 const config = require('../config/env');
+const { writeJsonAtomic } = require('../utils/atomicWrite');
 
 let accessToken = '';
 
@@ -14,7 +15,7 @@ function loadCache() {
 }
 
 function saveCache(liveList) {
-    fs.writeFileSync(config.paths.twitchLiveCacheFile, JSON.stringify(liveList, null, 2));
+    writeJsonAtomic(config.paths.twitchLiveCacheFile, liveList);
 }
 
 // Recupera token da Twitch

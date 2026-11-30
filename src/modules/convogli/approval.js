@@ -15,6 +15,13 @@ async function approveRequest({ interaction, requestId, config, client }) {
     if (!request) throw new Error('Richiesta non trovata.');
     if (request.status !== 'pending') throw new Error('Richiesta già gestita.');
 
+    if (store.events.some(item => Number(item.truckersmp_id) === Number(request.event.truckersmp_id))) {
+        throw new Error('Evento già presente nel calendario.');
+    }
+    if (Number(request.event.data_utc) <= Date.now()) {
+        throw new Error("L'evento è già iniziato o è nel passato: non può essere approvato.");
+    }
+
     const event = {
         ...request.event,
         settimana: request.counters.weekCount,
@@ -23,12 +30,7 @@ async function approveRequest({ interaction, requestId, config, client }) {
         partner: request.partner,
         discord_code: request.discordCode,
         status: 'approved',
-        reminders: {
-            daily: false,
-            h24: false,
-            h2: false,
-            m15: false
-        }
+        reminders: buildInitialReminderFlags(request.event.data_utc)
     };
 
     store.events.push(event);
@@ -43,6 +45,7 @@ async function approveRequest({ interaction, requestId, config, client }) {
 
     await interaction.update({ embeds: [approvedEmbed], components: disableComponents(interaction.message.components) });
     await refreshCalendarMessage(client, config);
+    await notifyRequester(client, request.userId, `✅ Il tuo convoglio del ${request.event.data_locale} (${request.event.partenza} → ${request.event.destinazione}) è stato **approvato** ed è nel calendario.`);
 }
 
 async function rejectRequest({ interaction, requestId, reason, config, client }) {
@@ -74,6 +77,8 @@ async function rejectRequest({ interaction, requestId, reason, config, client })
     }
 
     await refreshCalendarMessage(client, config);
+    await notifyRequester(client, request.userId, `❌ Il tuo convoglio del ${request.event.data_locale} è stato **rifiutato**.
+Motivo: ${reason}`);
 
     if (config.channels.log) {
         const logChannel = await client.channels.fetch(config.channels.log).catch(() => null);

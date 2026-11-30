@@ -2,6 +2,31 @@ const fs = require('fs');
 const { EmbedBuilder } = require('discord.js');
 
 const config = require('../config/env');
+const { writeJsonAtomic } = require('../utils/atomicWrite');
+
+const ROLE_LABELS = {
+    '🚛': 'ETS2 / ATS',
+    '🚜': 'FS22',
+    '⚓': 'World of Warships',
+    '🚗': 'Assetto Corsa',
+    '✈️': 'Microsoft Flight Simulator',
+    '🎮': 'Rainbow Six Siege',
+    '🛠️': 'Minecraft',
+    '💀': 'FiveM',
+    '🇧🇬': 'Bulgarian Community',
+    '🇩🇪': 'German Community'
+};
+
+function buildRoleReactionEmbed(emojis) {
+    const lines = emojis.map(emoji => `${emoji} - ${ROLE_LABELS[emoji] || emoji}`).join('\n');
+    return new EmbedBuilder()
+        .setTitle('🎮 Seleziona i tuoi giochi e le tue community')
+        .setDescription(`
+Clicca per ricevere o rimuovere il ruolo:
+${lines}
+        `)
+        .setColor(0x2F3136);
+}
 
 function buildRoleReactionEmbed() {
     return new EmbedBuilder()
@@ -24,9 +49,20 @@ Clicca per ricevere o rimuovere il ruolo:
 
 async function setupRoleReaction(client) {
     const channelId = config.roleReactionChannelId;
-    const rolesMap = Object.fromEntries(
-        Object.entries(config.roleByEmoji).filter(([, roleId]) => Boolean(roleId))
-    );
+    const configuredRoles = Object.entries(config.roleByEmoji).filter(([, roleId]) => Boolean(roleId));
+    let rolesMap = Object.fromEntries(configuredRoles);
+
+    if (config.guildId && configuredRoles.length > 0) {
+        const guild = await client.guilds.fetch(config.guildId).catch(() => null);
+        const guildRoles = guild ? await guild.roles.fetch().catch(() => null) : null;
+        if (guildRoles) {
+            rolesMap = Object.fromEntries(configuredRoles.filter(([emoji, roleId]) => {
+                if (guildRoles.has(roleId)) return true;
+                console.warn(`⚠️ Role reaction: ruolo ${roleId} (${emoji}) non esiste più sul server, ignorato. Aggiorna l'ID nel file .env.`);
+                return false;
+            }));
+        }
+    }
 
     if (!channelId || Object.keys(rolesMap).length === 0) {
         console.warn('⚠️ Role reaction non configurata: canale o ruoli mancanti.');
@@ -63,6 +99,11 @@ async function setupRoleReaction(client) {
     }
 
     if (!message) {
+        message = await channel.send({ embeds: [buildRoleReactionEmbed(Object.keys(rolesMap))] });
+        writeJsonAtomic(config.paths.reactionMessageFile, { messageId: message.id });
+        console.log('✅ Nuovo messaggio role reaction creato e salvato.');
+    } else {
+        await message.edit({ embeds: [buildRoleReactionEmbed(Object.keys(rolesMap))] });
         message = await channel.send({ embeds: [buildRoleReactionEmbed()] });
         fs.writeFileSync(config.paths.reactionMessageFile, JSON.stringify({ messageId: message.id }, null, 2));
         console.log('✅ Nuovo messaggio role reaction creato e salvato.');
@@ -92,8 +133,9 @@ async function setupRoleReaction(client) {
         if (reaction.message.id !== message.id || user.bot) return;
         const roleId = rolesMap[reaction.emoji.name];
         if (!roleId) return;
-        const member = await reaction.message.guild.members.fetch(user.id);
-        await member.roles.add(roleId).catch(console.error);
+        const member = await reaction.message.guild.members.fetch(user.id).catch(() => null);
+        if (!member) return;
+        await member.roles.add(roleId).catch(error => console.error(`Errore assegnazione ruolo ${roleId}:`, error.message));
     });
 
     client.on('messageReactionRemove', async (reaction, user) => {
@@ -101,8 +143,9 @@ async function setupRoleReaction(client) {
         if (reaction.message.id !== message.id || user.bot) return;
         const roleId = rolesMap[reaction.emoji.name];
         if (!roleId) return;
-        const member = await reaction.message.guild.members.fetch(user.id);
-        await member.roles.remove(roleId).catch(console.error);
+        const member = await reaction.message.guild.members.fetch(user.id).catch(() => null);
+        if (!member) return;
+        await member.roles.remove(roleId).catch(error => console.error(`Errore rimozione ruolo ${roleId}:`, error.message));
     });
 
     client.on('guildMemberRemove', async member => {

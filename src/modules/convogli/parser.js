@@ -1,22 +1,39 @@
 const axios = require('axios');
 
+const ALLOWED_HOSTS = new Set(['truckersmp.com', 'www.truckersmp.com']);
+
 const HTTP_OPTIONS = {
     timeout: 10000,
     maxContentLength: 2_000_000,
     headers: {
         'User-Agent': 'SkullNetworkBot/1.0 (+Discord Integration)'
     },
+    maxRedirects: 3,
+    // ogni redirect deve restare su truckersmp.com (evita richieste verso indirizzi interni)
+    beforeRedirect: (options) => {
+        if (!ALLOWED_HOSTS.has(String(options.hostname || '').toLowerCase()) || options.protocol !== 'https:') {
+            throw new Error('Redirect verso un dominio non consentito.');
+        }
+    },
     validateStatus: status => status >= 200 && status < 400
 };
 
-function extractTruckersmpId(link) {
+// Accetta solo https://truckersmp.com/events/<id> e restituisce il link canonico, altrimenti null.
+function normalizeTruckersmpLink(link) {
     try {
-        const parsed = new URL(link);
-        const match = parsed.pathname.match(/\/events\/(\d+)/i);
-        return match ? Number(match[1]) : null;
+        const parsed = new URL(String(link || '').trim());
+        if (parsed.protocol !== 'https:' || !ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+        if (parsed.username || parsed.password) return null;
+        const match = parsed.pathname.match(/^\/events\/(\d{1,9})(?:-[^/]*)?\/?$/i);
+        return match ? `https://truckersmp.com/events/${match[1]}` : null;
     } catch {
         return null;
     }
+}
+
+function extractTruckersmpId(link) {
+    const canonical = normalizeTruckersmpLink(link);
+    return canonical ? Number(canonical.match(/(\d+)$/)[1]) : null;
 }
 
 function parseJsonLdEvent(html) {
@@ -136,7 +153,8 @@ function formatLocalDate(dateMs, locale = 'it-IT', timeZone = 'Europe/Rome') {
     }).format(new Date(dateMs));
 }
 
-async function parseTruckersmpEvent(link) {
+async function parseTruckersmpEvent(rawLink) {
+    const link = normalizeTruckersmpLink(rawLink);
     const truckersmpId = extractTruckersmpId(link);
     if (!truckersmpId) {
         throw new Error('Link TruckersMP non valido. Usa un link evento tipo https://truckersmp.com/events/12345');
@@ -180,5 +198,6 @@ async function parseTruckersmpEvent(link) {
 }
 
 module.exports = {
-    parseTruckersmpEvent
+    parseTruckersmpEvent,
+    normalizeTruckersmpLink
 };

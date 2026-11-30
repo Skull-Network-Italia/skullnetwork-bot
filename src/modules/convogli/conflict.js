@@ -15,3 +15,4 @@ function findConflicts(events, targetDateUtc, thresholdMinutes = 90) {
 }
 
 module.exports = { findConflicts };
+module.exports = { findConflicts };

@@ -19,15 +19,23 @@ function loadConvogli(config) {
 
     if (!Array.isArray(raw.events)) raw.events = [];
     if (!Array.isArray(raw.requests)) raw.requests = [];
-    if (!raw.meta || typeof raw.meta !== 'object') raw.meta = { inviteMessageId: '', calendarMessageId: '' };
+    if (!raw.meta || typeof raw.meta !== 'object') raw.meta = { inviteMessageId: '', calendarMessageIds: [] };
     if (typeof raw.meta.inviteMessageId !== 'string') raw.meta.inviteMessageId = '';
-    if (typeof raw.meta.calendarMessageId !== 'string') raw.meta.calendarMessageId = '';
+
+    // Backward-compat: support old single calendarMessageId string
+    if (Array.isArray(raw.meta.calendarMessageIds)) {
+        // ok
+    } else if (typeof raw.meta.calendarMessageId === 'string' && raw.meta.calendarMessageId) {
+        raw.meta.calendarMessageIds = [raw.meta.calendarMessageId];
+    } else {
+        raw.meta.calendarMessageIds = [];
+    }
 
     return raw;
 }
 
 function saveConvogli(config, store) {
-    fs.writeFileSync(config.paths.convogliFile, JSON.stringify(store, null, 2));
+    writeJsonAtomic(config.paths.convogliFile, store);
 }
 
 function prunePastEvents(store, graceMs = 2 * 60 * 60 * 1000) {
@@ -35,6 +43,13 @@ function prunePastEvents(store, graceMs = 2 * 60 * 60 * 1000) {
     const before = store.events.length;
     store.events = store.events.filter(event => Number(event.data_utc) >= now - graceMs);
     return before - store.events.length;
+}
+
+function pruneOldRequests(store, maxAgeMs = 30 * 24 * 60 * 60 * 1000) {
+    const now = Date.now();
+    const before = store.requests.length;
+    store.requests = store.requests.filter(request => request.status === 'pending' || now - Number(request.reviewedAt || request.createdAt || now) < maxAgeMs);
+    return before - store.requests.length;
 }
 
 function removeEventByTruckersmpId(store, truckersmpId) {
@@ -58,11 +73,32 @@ function getMonthKey(dateMs) {
     return `${date.getUTCFullYear()}-${date.getUTCMonth() + 1}`;
 }
 
+function formatLocalDate(dateMs, locale = 'it-IT', timeZone = 'Europe/Rome') {
+    return new Intl.DateTimeFormat(locale, {
+        timeZone,
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+    }).format(new Date(dateMs));
+}
+
 function getUpcomingApprovedEvents(store) {
     const now = Date.now();
     return store.events
-        .filter(event => event.status === 'approved' && Number(event.data_utc) >= now - 6 * 60 * 60 * 1000)
-        .sort((a, b) => Number(a.data_utc) - Number(b.data_utc));
+        .filter(event => {
+            if (event.status !== 'approved') return false;
+            const dataUtc = Number(event.data_utc);
+            if (!Number.isFinite(dataUtc)) return false;
+            return dataUtc >= now - 6 * 60 * 60 * 1000;
+        })
+        .map(event => ({
+            ...event,
+            data_utc: Number(event.data_utc),
+            data_locale: formatLocalDate(Number(event.data_utc))
+        }))
+        .sort((a, b) => a.data_utc - b.data_utc);
 }
 
 function getCountersForDate(store, dateMs) {
@@ -102,11 +138,8 @@ function createInviteEmbed() {
         .setColor(EMBED_COLORS.brand)
         .setTitle('🚛 Sistema Convogli')
         .setDescription([
-            'Invia qui la tua proposta convoglio TruckersMP.',
+            'Invia qui il tuo invito per invitarci al tuo convoglio.',
             '',
-            '• Parsing automatico evento (API TruckersMP)',
-            '• Validazioni conflitti/limiti',
-            '• Revisione staff con approvazione'
         ].join('\n'))
         .setFooter({ text: 'Skull Network • Convogli ETS2/ATS' })
         .setTimestamp();
@@ -163,8 +196,7 @@ function buildCalendarEmbeds(store) {
     const now = Date.now();
     const currentCounters = getCountersForDate(store, now);
 
-    const sorted = [...events].sort((a, b) => Number(a.data_utc) - Number(b.data_utc));
-    const eventBlocks = sorted.map((event, idx) => formatEventLine(event, idx));
+    const eventBlocks = events.map((event, idx) => formatEventLine(event, idx));
 
     const headerEmbed = new EmbedBuilder()
         .setColor(EMBED_COLORS.calendar)
@@ -182,15 +214,16 @@ function buildCalendarEmbeds(store) {
         return [headerEmbed];
     }
 
-    const maxDesc = 3800;
+    const maxDesc = 2500;
     const descriptions = [];
     let current = '';
 
     for (const block of eventBlocks) {
-        const candidate = current ? `${current}\n\n${block}` : block;
+        const safeBlock = block.length > maxDesc ? `${block.slice(0, maxDesc - 100)}\n…` : block;
+        const candidate = current ? `${current}\n\n${safeBlock}` : safeBlock;
         if (candidate.length > maxDesc) {
-            descriptions.push(current);
-            current = block;
+            if (current) descriptions.push(current);
+            current = safeBlock;
         } else {
             current = candidate;
         }
@@ -209,7 +242,8 @@ function buildCalendarEmbeds(store) {
         embeds.push(embed);
     });
 
-    return embeds.slice(0, 10);
+    // Return all embeds; caller will chunk into messages (10 embed limit per message)
+    return embeds;
 }
 
 async function refreshCalendarMessage(client, config) {
@@ -220,19 +254,63 @@ async function refreshCalendarMessage(client, config) {
     const channel = await client.channels.fetch(config.channels.calendario).catch(() => null);
     if (!channel || !channel.isTextBased()) return;
 
-    let calendarMessage = null;
-    if (store.meta.calendarMessageId) {
-        calendarMessage = await channel.messages.fetch(store.meta.calendarMessageId).catch(() => null);
+    const embeds = buildCalendarEmbeds(store);
+
+    // Chunk embeds into groups respecting Discord limits: max 10 embeds and ~6000 total chars per message
+    const chunks = [];
+    let currentChunk = [];
+    let currentSize = 0;
+    for (const embed of embeds) {
+        const json = embed.toJSON ? embed.toJSON() : embed;
+        const embSize = Buffer.byteLength(JSON.stringify(json), 'utf8');
+        const wouldExceed = currentChunk.length >= 10 || (currentSize + embSize) > 5600;
+        if (wouldExceed) {
+            if (currentChunk.length > 0) chunks.push(currentChunk);
+            currentChunk = [embed];
+            currentSize = embSize;
+        } else {
+            currentChunk.push(embed);
+            currentSize += embSize;
+        }
+    }
+    if (currentChunk.length > 0) chunks.push(currentChunk);
+
+    const existingIds = Array.isArray(store.meta.calendarMessageIds)
+        ? store.meta.calendarMessageIds
+        : (store.meta.calendarMessageId ? [store.meta.calendarMessageId] : []);
+
+    // Robust approach: delete all old calendar messages and recreate them in correct order
+    for (const id of existingIds) {
+        const msg = await channel.messages.fetch(id).catch(() => null);
+        if (msg && msg.delete) await msg.delete().catch(() => null);
     }
 
-    if (!calendarMessage) {
-        calendarMessage = await channel.send({ embeds: buildCalendarEmbeds(store), components: createCalendarComponents() });
-        store.meta.calendarMessageId = calendarMessage.id;
-        saveConvogli(config, store);
-        return;
+    const newIds = [];
+
+    for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        let sent = null;
+        try {
+            sent = await channel.send({ embeds: chunk, components: createCalendarComponents() });
+        } catch (err) {
+            console.error('Errore invio chunk calendario:', err && err.message ? err.message : err);
+            sent = null;
+        }
+        if (sent) newIds.push(sent.id);
     }
 
-    await calendarMessage.edit({ embeds: buildCalendarEmbeds(store), components: createCalendarComponents() });
+    // If no chunks (no embeds), create a single header message
+    if (chunks.length === 0) {
+        try {
+            const sent = await channel.send({ embeds: embeds, components: createCalendarComponents() });
+            if (sent) newIds.push(sent.id);
+        } catch (err) {
+            console.error('Errore invio header calendario:', err && err.message ? err.message : err);
+        }
+    }
+
+    store.meta.calendarMessageIds = newIds;
+    saveConvogli(config, store);
 }
 
 module.exports = {
@@ -243,6 +321,13 @@ module.exports = {
     ensureInviteMessage,
     refreshCalendarMessage,
     prunePastEvents,
+    pruneOldRequests,
+    removeEventByTruckersmpId,
+    getWeekKey,
+    getMonthKey,
+    // exported for testing
+    buildCalendarEmbeds
+};
     removeEventByTruckersmpId,
     getWeekKey,
     getMonthKey

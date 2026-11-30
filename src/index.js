@@ -4,14 +4,14 @@ const fs = require('fs');
 const { setTimeout: sleep } = require('node:timers/promises');
 
 const config = require('./config/env');
+const { writeJsonAtomic } = require('./utils/atomicWrite');
 const updateMemberCount = require('./modules/updateMemberCount');
 const welcome = require('./modules/welcome');
 const setupRoleReaction = require('./modules/roleReaction');
 const { checkLiveStatus } = require('./modules/twitchLiveChecker');
-const handleSocialCommand = require('./commands/social');
-const handleRulesDsCommand = require('./commands/rulesds');
+const { registerSlashCommands, createSlashHandler } = require('./commands/slash');
 const { bootstrapConvogli, handleConvogliInteraction } = require('./modules/convogli');
-const { bootstrapTickets, handleTicketInteraction, handleTicketPanelCommand } = require('./modules/tickets');
+const { bootstrapTickets, handleTicketInteraction } = require('./modules/tickets');
 const { startReminders } = require('./scheduler/reminders');
 const { createLanguageModerator } = require('./modules/languageModeration');
 
@@ -38,24 +38,6 @@ let bans = {};
 if (fs.existsSync(config.paths.bansFile)) {
     bans = JSON.parse(fs.readFileSync(config.paths.bansFile, 'utf8'));
 }
-
-let rankData = { users: {} };
-if (fs.existsSync(config.paths.rankDataFile)) {
-    try {
-        const parsed = JSON.parse(fs.readFileSync(config.paths.rankDataFile, 'utf8'));
-        // fallback sicuro se il file non contiene la struttura attesa
-        rankData = (parsed && typeof parsed === 'object') ? parsed : { users: {} };
-    } catch (error) {
-        console.error('Errore lettura rankData.json, uso struttura vuota.', error);
-    }
-}
-// garantire sempre la presenza di users come oggetto
-if (!rankData || typeof rankData !== 'object') rankData = { users: {} };
-if (!rankData.users || typeof rankData.users !== 'object') rankData.users = {};
-
-const voiceSessionTracker = new Map();
-const messageSpamTracker = new Map();
-const duplicateMessageTracker = new Map();
 
 const AUDIT_MEMBER_KICK = 20;
 const AUDIT_MEMBER_BAN_ADD = 22;
@@ -161,139 +143,6 @@ async function clearChannelMessagesHourly(client, channelId) {
 
     if (deletedCount > 0) {
         console.log(`🧹 Pulizia oraria canale ${channelId}: rimossi ${deletedCount} messaggi.`);
-    }
-}
-
-function persistRankData() {
-    fs.writeFileSync(config.paths.rankDataFile, JSON.stringify(rankData, null, 2));
-}
-
-function getOrCreateRankProfile(userId) {
-    // difensivo: assicurarsi che rankData e rankData.users esistano
-    if (!rankData || typeof rankData !== 'object') rankData = { users: {} };
-    if (!rankData.users || typeof rankData.users !== 'object') rankData.users = {};
-
-    if (!rankData.users[userId]) {
-        rankData.users[userId] = { level: 0, voiceMs: 0, messageCount: 0, lastActivityAt: Date.now() };
-    }
-    return rankData.users[userId];
-}
-
-async function sendRankLog(client, guild, text) {
-    if (!config.rankLogChannelId) return;
-
-    const channel = guild.channels.cache.get(config.rankLogChannelId)
-        || await guild.channels.fetch(config.rankLogChannelId).catch(() => null)
-        || await client.channels.fetch(config.rankLogChannelId).catch(() => null);
-
-    if (!channel || !channel.isTextBased()) return;
-    await channel.send(text);
-}
-
-async function adjustLevel(client, guild, userId, amount, reason) {
-    const profile = getOrCreateRankProfile(userId);
-    const previousLevel = profile.level;
-    const nextLevel = Math.max(0, previousLevel + amount);
-    if (nextLevel === previousLevel) return;
-
-    profile.level = nextLevel;
-    persistRankData();
-
-    const delta = nextLevel - previousLevel;
-    const emoji = delta > 0 ? '📈' : '📉';
-    const sign = delta > 0 ? '+' : '';
-
-    await sendRankLog(client, guild, `${emoji} <@${userId}> ${sign}${delta} livello (${previousLevel} → ${nextLevel}). Motivo: ${reason}.`);
-}
-
-function isMessageSpam(message) {
-    const now = Date.now();
-    const userId = message.author.id;
-    const timestamps = messageSpamTracker.get(userId) || [];
-    const freshTimestamps = timestamps.filter(timestamp => now - timestamp <= config.rank.spamWindowMs);
-    freshTimestamps.push(now);
-    messageSpamTracker.set(userId, freshTimestamps);
-
-    const duplicateState = duplicateMessageTracker.get(userId) || { content: '', count: 0, lastAt: 0 };
-    const normalizedContent = message.content.trim().toLowerCase();
-
-    if (normalizedContent && duplicateState.content === normalizedContent && (now - duplicateState.lastAt) <= config.rank.spamWindowMs) {
-        duplicateState.count += 1;
-    } else {
-        duplicateState.content = normalizedContent;
-        duplicateState.count = 1;
-    }
-
-    duplicateState.lastAt = now;
-    duplicateMessageTracker.set(userId, duplicateState);
-
-    return freshTimestamps.length >= config.rank.spamMessageLimit || duplicateState.count >= config.rank.spamDuplicateLimit;
-}
-
-async function addVoiceProgress(client, member, elapsedMs) {
-    if (!member || member.user.bot || elapsedMs <= 0) return;
-
-    const profile = getOrCreateRankProfile(member.id);
-    profile.lastActivityAt = Date.now();
-    profile.voiceMs += elapsedMs;
-
-    const gainedLevels = Math.floor(profile.voiceMs / config.rank.levelUpVoiceMs);
-    if (gainedLevels > 0) {
-        profile.voiceMs -= gainedLevels * config.rank.levelUpVoiceMs;
-        await adjustLevel(client, member.guild, member.id, gainedLevels, `+1 livello ogni 24 ore in vocale (x${gainedLevels})`);
-    }
-
-    persistRankData();
-}
-
-function getValidHumansInVoice(channel) {
-    if (!channel || channel.type !== ChannelType.GuildVoice) return [];
-    return channel.members.filter(member => !member.user.bot);
-}
-
-async function flushVoiceSession(client, member, timestamp = Date.now()) {
-    if (!member || member.user.bot) return;
-
-    const session = voiceSessionTracker.get(member.id);
-    if (!session) return;
-
-    const channel = member.guild.channels.cache.get(session.channelId)
-        || await member.guild.channels.fetch(session.channelId).catch(() => null);
-
-    const humansInVoice = getValidHumansInVoice(channel);
-    if (humansInVoice.size > 1) {
-        await addVoiceProgress(client, member, Math.max(0, timestamp - session.startedAt));
-    }
-
-    voiceSessionTracker.delete(member.id);
-}
-
-async function handleInactivitySweep(client) {
-    try {
-      const now = Date.now();
-      const users = (rankData && typeof rankData.users === 'object' && rankData.users) ? rankData.users : {};
-      const inactivityMs = (config && config.rank && typeof config.rank.inactivityMs === 'number') ? config.rank.inactivityMs : 24 * 60 * 60 * 1000;
-  
-      for (const guild of client.guilds.cache.values()) {
-        for (const [userId, profileRaw] of Object.entries(users)) {
-          const profile = profileRaw || getOrCreateRankProfile(userId);
-          if (typeof profile.lastActivityAt !== 'number') profile.lastActivityAt = Date.now();
-  
-          const member = guild.members.cache.get(userId)
-            || await guild.members.fetch(userId).catch(() => null);
-          if (!member || member.user?.bot) continue;
-  
-          const elapsed = now - profile.lastActivityAt;
-          if (elapsed < inactivityMs) continue;
-  
-          const penaltySteps = Math.floor(elapsed / inactivityMs);
-          profile.lastActivityAt += penaltySteps * inactivityMs;
-          persistRankData();
-          await adjustLevel(client, guild, userId, -penaltySteps, `inattività oltre 24 ore (x${penaltySteps})`);
-        }
-      }
-    } catch (err) {
-      console.error('Errore controllo inattività rank:', err);
     }
 }
 
@@ -491,14 +340,13 @@ async function wasMovedByAllowedUser(guild, movedUserId, allowedUserIds) {
 client.once('clientReady', async () => {
     console.log(`✅ SkullBot online come ${client.user.tag}`);
 
-    await updateMemberCount(client);
-    const memberJob = new cron.CronJob('*/5 * * * *', () => updateMemberCount(client));
+    await updateMemberCount(client).catch(error => console.error('Errore aggiornamento conteggio membri:', error));
+    const memberJob = new cron.CronJob('*/5 * * * *', () => updateMemberCount(client).catch(error => console.error('Errore aggiornamento conteggio membri:', error)));
     memberJob.start();
 
-    setInterval(() => checkLiveStatus(client), 60000);
     setInterval(() => {
-        handleInactivitySweep(client).catch(error => console.error('Errore controllo inattività rank:', error));
-    }, 60 * 1000);
+        Promise.resolve(checkLiveStatus(client)).catch(error => console.error('Errore controllo live Twitch:', error));
+    }, 60000);
 
     if (!config.dailyGreetingChannelId) {
         console.error('DAILY_GREETING_CHANNEL_ID mancante nel file .env: messaggi programmati disattivati.');
@@ -532,6 +380,7 @@ client.once('clientReady', async () => {
 
     }
 
+    await registerSlashCommands(client, config).catch(error => console.error('Errore registrazione slash command:', error));
     await setupRoleReaction(client);
     await bootstrapPrivateVoiceChannels(client);
     await bootstrapTickets(client, config);
@@ -564,16 +413,6 @@ client.on('guildMemberAdd', welcome);
 
 client.on('guildMemberRemove', async member => {
     try {
-        if (rankData.users[member.id]) {
-            delete rankData.users[member.id];
-            persistRankData();
-            await sendRankLog(client, member.guild, `🗑️ <@${member.id}> ha lasciato il server: progressi rank azzerati.`);
-        }
-
-        voiceSessionTracker.delete(member.id);
-        messageSpamTracker.delete(member.id);
-        duplicateMessageTracker.delete(member.id);
-
         await sleep(1500);
 
         const wasKicked = await isRecentModerationAction(member.guild, AUDIT_MEMBER_KICK, member.id);
@@ -619,18 +458,6 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
 
     if (!member || member.user.bot) return;
 
-    if (oldChannel && oldState.channelId !== newState.channelId) {
-        await flushVoiceSession(client, member);
-    }
-
-    const oldHumans = getValidHumansInVoice(oldChannel);
-    if (oldHumans.size === 1) {
-        const lastHuman = oldHumans.first();
-        if (lastHuman) {
-            voiceSessionTracker.set(lastHuman.id, { channelId: oldChannel.id, startedAt: Date.now() });
-        }
-    }
-
     if (isManagedPrivateVoiceChannel(oldChannel) && oldState.channelId !== newState.channelId) {
         schedulePrivateVoiceCleanup(oldChannel);
 
@@ -643,21 +470,6 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
     }
 
     if (!destinationChannel) return;
-
-    const profile = getOrCreateRankProfile(member.id);
-    profile.lastActivityAt = Date.now();
-    persistRankData();
-
-    const humans = getValidHumansInVoice(destinationChannel);
-    if (humans.size > 1) {
-        for (const human of humans.values()) {
-            if (!voiceSessionTracker.has(human.id)) {
-                voiceSessionTracker.set(human.id, { channelId: destinationChannel.id, startedAt: Date.now() });
-            }
-        }
-    } else {
-        voiceSessionTracker.delete(member.id);
-    }
 
     if (isManagedPrivateVoiceChannel(destinationChannel)) {
         clearPrivateVoiceCleanup(destinationChannel.id);
@@ -705,8 +517,12 @@ client.on('channelDelete', channel => {
     clearPrivateVoiceCleanup(channel.id);
 });
 
+const handleSlashCommand = createSlashHandler({ client, config, createPrivateVoiceChannel });
+
 client.on('interactionCreate', async interaction => {
     try {
+        if (await handleSlashCommand(interaction)) return;
+
         const ticketHandled = await handleTicketInteraction(interaction, config);
         if (ticketHandled) return;
 
@@ -726,17 +542,23 @@ client.on('interactionCreate', async interaction => {
     }
 });
 
+// Owner del server, staff e chi puo' gestire i messaggi non sono soggetti al filtro dei link vietati.
+function isExemptFromLinkFilter(message) {
+    const member = message.member;
+    if (!member) return false;
+    if (message.author.id === message.guild.ownerId || message.author.id === config.ownerId) return true;
+    if (config.staffRoleId && member.roles.cache.has(config.staffRoleId)) return true;
+    if (config.ticketStaffRoleId && member.roles.cache.has(config.ticketStaffRoleId)) return true;
+    return member.permissions.has(PermissionFlagsBits.ManageMessages);
+}
+
 client.on('messageCreate', async message => {
     if (message.author.bot || !message.guild) return;
 
     try {
         if (await moderateLanguage(message, client)) return;
 
-        const profile = getOrCreateRankProfile(message.author.id);
-        profile.lastActivityAt = Date.now();
-        persistRankData();
-
-        if (forbiddenPatterns.some(pattern => pattern.test(message.content))) {
+        if (!isExemptFromLinkFilter(message) && forbiddenPatterns.some(pattern => pattern.test(message.content))) {
             try {
                 await message.delete();
                 const userId = message.author.id;
@@ -744,7 +566,10 @@ client.on('messageCreate', async message => {
 
                 const logChannel = client.channels.cache.get(config.logChannelId);
                 if (logChannel) {
-                    logChannel.send(`⚠️ Link vietato inviato da <@${userId}> (${message.author.tag}) - Tentativo ${userViolations[userId]}/3\nContenuto: \`${message.content}\``);
+                    logChannel.send({
+                        content: `⚠️ Link vietato inviato da <@${userId}> (${message.author.tag}) - Tentativo ${userViolations[userId]}/3\nContenuto: \`${message.content.replace(/`/g, '')}\``.slice(0, 1900),
+                        allowedMentions: { parse: [] }
+                    });
                 }
 
                 await message.channel.send({
@@ -752,12 +577,10 @@ client.on('messageCreate', async message => {
                     allowedMentions: { users: [userId] }
                 });
 
-                await adjustLevel(client, message.guild, userId, -1, 'violazione regole rilevata dal bot');
-
                 if (userViolations[userId] >= 3 && !bans[userId]) {
                     await message.guild.members.ban(userId, { reason: 'Link non autorizzati (3 violazioni)' });
                     bans[userId] = { tag: message.author.tag, timestamp: new Date().toISOString(), reason: 'Link non autorizzati (3 violazioni)' };
-                    fs.writeFileSync(config.paths.bansFile, JSON.stringify(bans, null, 2));
+                    writeJsonAtomic(config.paths.bansFile, bans);
                     if (logChannel) logChannel.send(`🔨 <@${userId}> è stato **bannato permanentemente** per spam di link non autorizzati.`);
                     delete userViolations[userId];
                 }
@@ -765,36 +588,6 @@ client.on('messageCreate', async message => {
                 console.error('Errore gestione link vietato:', err);
             }
             return;
-        }
-
-        if (isMessageSpam(message)) return;
-
-        profile.messageCount += 1;
-        const gainedLevelsFromMessages = Math.floor(profile.messageCount / config.rank.levelUpMessages);
-        if (gainedLevelsFromMessages > 0) {
-            profile.messageCount -= gainedLevelsFromMessages * config.rank.levelUpMessages;
-            await adjustLevel(client, message.guild, message.author.id, gainedLevelsFromMessages, `+1 livello ogni 1000 messaggi (x${gainedLevelsFromMessages})`);
-        }
-        persistRankData();
-
-        if (message.content === '!ciao') {
-            message.reply('Ciao e benvenuto su Skull Network Italia! 💀');
-        }
-
-        if (message.content === '!social') {
-            return handleSocialCommand(client, message);
-        }
-
-        if (message.content === '!rulesds') {
-            return handleRulesDsCommand(message);
-        }
-
-        if (message.content === '!creavocale') {
-            return createPrivateVoiceChannel(message);
-        }
-
-        if (message.content === '!ticketpanel') {
-            return handleTicketPanelCommand(client, message, config);
         }
     } catch (err) {
         console.error('Errore gestione messageCreate:', err);
