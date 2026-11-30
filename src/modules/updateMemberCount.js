@@ -1,5 +1,7 @@
 const config = require('../config/env');
 
+let lastHumanCount = null;
+
 async function updateMemberCount(client) {
     try {
         const guild = client.guilds.cache.get(config.guildId);
@@ -16,7 +18,10 @@ async function updateMemberCount(client) {
 
         const humanCount = totalMembers - botCount;
 
+        if (humanCount === lastHumanCount) return;
+
         await channel.setName(`👥 Membri: ${humanCount}`);
+        lastHumanCount = humanCount;
         console.log(`✅ Conteggio membri umani aggiornato: ${humanCount}`);
     } catch (error) {
         console.error("❌ Errore nell'aggiornamento del member count:", error);

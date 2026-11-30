@@ -1,22 +1,5 @@
 module.exports = async function handleWelcome(member) {
     const welcomeMessage = `
-━━━━━━━━━━━━━━━━━━━━
-👋 **Benvenuto/a in Skull Network Italia**  
-━━━━━━━━━━━━━━━━━━━━
-
-Ciao **${member.user.username}**,  
-è un vero piacere accoglierti nella nostra **community multigaming**.  
-Qui troverai uno spazio dedicato al rispetto, alla collaborazione e alla passione per il gioco. Che tu sia un veterano o un nuovo arrivato, il tuo contributo è importante per noi.
-
-📌 Ti invitiamo a:
-• Leggere attentamente il regolamento nel canale **#regolamento**  
-• Presentarti alla community nel canale **#presentazioni**  
-• Personalizzare il tuo profilo Discord e scegliere i ruoli se disponibili
-
-Il nostro staff è sempre disponibile per qualsiasi domanda o supporto.
-
-Ti auguriamo una splendida permanenza.  
-Benvenuto in famiglia. 💀
 
 ━━━━━━━━━━━━━━━━━━━━
 
